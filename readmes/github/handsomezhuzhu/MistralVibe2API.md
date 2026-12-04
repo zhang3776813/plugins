@@ -105,6 +105,45 @@ Accept: text/event-stream        # 流式时
 4. **优先使用 Vibe 表面的模型名**（`mistral-vibe-cli-latest` 等），这是 CLI 真正发上去的线报名；
 5. **只透传 `content-type` 和 `accept`**，其余客户端头全部剥掉（`user-agent`、`x-stainless-*`、`x-title`、`origin`、`referer`、`anthropic-*`、`x-api-key`、cookie……）， Mistral 看不到前端是哪个 harness。
 
+### ✅ 2026-12-01 政策生效后：关键在请求体的归属 metadata（实测）
+
+政策生效后我一度判断"指纹已失效"，**那是错的**。真正决定计费归属的不是 UA，而是请求体里 `metadata` 的**归属字段**。
+
+贡献者 [@Alexander4731](https://github.com/Alexander4731) 的 [PR #1](https://github.com/handsomezhuzhu/MistralVibe2API/pull/1) 指出官方客户端会带 `metadata.call_source: "vibe_code"`，顺藤摸瓜在官方仓库找到完整定义（`vibe/core/telemetry/types.py` 的 `TelemetryRequestMetadata`、`build_metadata.py`）：每次 provider 请求都携带一组会话归属字段，Mistral 靠它把 completion 归入 `quota.request_done`（Vibe 请求计量）。
+
+**实测对比（付费 Vibe key，政策生效后）：**
+
+| 请求方式 | Vibe 池 | API 池 |
+| --- | --- | --- |
+| 无 metadata（旧版代理） | 0 | +0.0047pp |
+| 仅 `call_source` | 0 | +（仍旧记 API） |
+| **完整归属 metadata** | **+0.003866pp** | **0** |
+| 经完整代理端到端（OpenAI 路由） | +0.004572pp | **0** |
+| 经完整代理端到端（Anthropic 路由） | +0.004928pp | **0** |
+
+代理现在给每个 `/chat/completions` 请求补上 CLI 同样的归属块：
+
+```json
+"metadata": {
+  "call_source": "vibe_code", "call_type": "main_call", "host_kind": "local",
+  "session_id": "vibe-<同一对话稳定>", "agent_entrypoint": "cli",
+  "client_name": "vibe_cli", "client_version": "3.1.5", "agent_version": "3.1.5",
+  "version": "3.1.5", "os": "<本机>", "arch": "<本机>"
+}
+```
+
+- **`session_id` 按对话稳定**（由首条用户消息派生），同一对话的多轮请求归为同一会话
+- 调用方显式提供的同名字段优先（逐字段保留）
+- 同时按 Mistral schema 清理 assistant 消息里的 `reasoning_content` / `reasoning`（否则 422，这是 PR 修的另一半问题）
+
+#### 仍然存在的限制
+
+1. **Mistral 随时可能收紧**：这依赖官方字段被接受，属于"让请求看起来像官方客户端"，不是官方授权的第三方通道。若哪天失效，第一件事是重新核对官方 `build_metadata.py` 有没有新增必填字段。
+2. **需要 Vibe 类型 key**（`plan_type: CHAT`）：API key 无论带什么 metadata 都记 API 池（见下一节实测）。
+3. **OAuth 路径不可行**：CLI 有 OAuth 登录（`auth.mistral.ai`，`client_id` 为内部注册，`VIBE_CLI_OIDC_ENABLED` 控制），但那是私有的客户端身份，第三方实现属于冒用，且 token 校验（issuer/audience/client_id）随时可收紧。
+
+### 关键实测：计量归属由 key 类型决定，不是客户端指纹
+
 ### 关键实测：计量归属由 key 类型决定，不是客户端指纹
 
 用三种 key 交叉实测（2026-11，同账户）：
